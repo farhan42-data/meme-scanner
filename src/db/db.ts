@@ -14,6 +14,14 @@ db.exec("PRAGMA journal_mode = WAL");
 const schema = readFileSync(join(__dirname, "schema.sql"), "utf-8");
 db.exec(schema);
 
+// CREATE TABLE IF NOT EXISTS doesn't add new columns to a table that already
+// existed before this column was introduced — patch it in for databases
+// created by earlier versions of this app.
+const tokensColumns = (db.prepare("PRAGMA table_info(tokens)").all() as { name: string }[]).map((c) => c.name);
+if (!tokensColumns.includes("chain")) {
+  db.exec("ALTER TABLE tokens ADD COLUMN chain TEXT NOT NULL DEFAULT 'solana'");
+}
+
 export interface TokenRecord {
   mint_address: string;
   name: string | null;
@@ -25,21 +33,22 @@ export interface TokenRecord {
   image_url: string | null;
   raw_payload: string;
   discovered_at: number;
+  chain?: string;
 }
 
 const insertStmt = db.prepare(`
   INSERT INTO tokens (
     mint_address, name, ticker, creator_wallet, initial_market_cap,
-    launch_time, metadata_uri, image_url, raw_payload, discovered_at
+    launch_time, metadata_uri, image_url, raw_payload, discovered_at, chain
   ) VALUES (
     @mint_address, @name, @ticker, @creator_wallet, @initial_market_cap,
-    @launch_time, @metadata_uri, @image_url, @raw_payload, @discovered_at
+    @launch_time, @metadata_uri, @image_url, @raw_payload, @discovered_at, @chain
   )
   ON CONFLICT(mint_address) DO NOTHING
 `);
 
 export function insertToken(record: TokenRecord): boolean {
-  const result = insertStmt.run({ ...record });
+  const result = insertStmt.run({ ...record, chain: record.chain ?? "solana" });
   return Number(result.changes) > 0;
 }
 
@@ -91,7 +100,7 @@ export function upsertSafetyCheck(record: SafetyCheckRecord): void {
 }
 
 const countByCreatorStmt = db.prepare(`
-  SELECT COUNT(*) AS count FROM tokens WHERE creator_wallet = ? AND mint_address != ?
+  SELECT COUNT(*) AS count FROM tokens WHERE creator_wallet = ? AND mint_address != ? AND chain = 'solana'
 `);
 
 export function countPriorLaunchesByCreator(creatorWallet: string, excludeMint: string): number {
@@ -118,6 +127,7 @@ const recentWithSafetyStmt = db.prepare(`
     )
   ) ms ON ms.mint_address = t.mint_address
   LEFT JOIN scores sc ON sc.mint_address = t.mint_address
+  WHERE t.chain = 'solana'
   ORDER BY t.discovered_at DESC LIMIT ?
 `);
 
@@ -153,7 +163,7 @@ export function insertMarketSnapshot(record: MarketSnapshotRecord): void {
 }
 
 const trackedMintsStmt = db.prepare(`
-  SELECT mint_address FROM tokens WHERE discovered_at >= ? ORDER BY discovered_at DESC
+  SELECT mint_address FROM tokens WHERE discovered_at >= ? AND chain = 'solana' ORDER BY discovered_at DESC
 `);
 
 export function getTrackedMints(sinceMs: number): string[] {
@@ -163,7 +173,7 @@ export function getTrackedMints(sinceMs: number): string[] {
 
 const trackedMintsWithCurveStmt = db.prepare(`
   SELECT mint_address, json_extract(raw_payload, '$.bondingCurveKey') AS bonding_curve_key
-  FROM tokens WHERE discovered_at >= ? ORDER BY discovered_at DESC
+  FROM tokens WHERE discovered_at >= ? AND chain = 'solana' ORDER BY discovered_at DESC
 `);
 
 export function getTrackedMintsWithBondingCurve(
@@ -305,7 +315,7 @@ const scoringInputsStmt = db.prepare(`
     SELECT m1.mint_address, m1.market_cap_usd FROM market_snapshots m1
     WHERE m1.captured_at = (SELECT MIN(m2.captured_at) FROM market_snapshots m2 WHERE m2.mint_address = m1.mint_address)
   ) earliest ON earliest.mint_address = t.mint_address
-  WHERE t.discovered_at >= ?
+  WHERE t.discovered_at >= ? AND t.chain = 'solana'
 `);
 
 export function getScoringInputs(sinceMs: number): ScoringInput[] {
@@ -492,4 +502,83 @@ export interface PaperStats {
 
 export function getPaperStats(): PaperStats {
   return paperStatsStmt.get() as unknown as PaperStats;
+}
+
+export interface ManualWatchToken {
+  chain: string;
+  address: string;
+  label: string | null;
+  added_at: number;
+}
+
+const insertWatchTokenStmt = db.prepare(`
+  INSERT INTO manual_watch_tokens (chain, address, label, added_at)
+  VALUES (@chain, @address, @label, @added_at)
+  ON CONFLICT(chain, address) DO NOTHING
+`);
+
+export function addManualWatchToken(record: ManualWatchToken): boolean {
+  const result = insertWatchTokenStmt.run({ ...record });
+  return Number(result.changes) > 0;
+}
+
+const watchTokensForChainStmt = db.prepare(`SELECT * FROM manual_watch_tokens WHERE chain = ?`);
+
+export function getManualWatchTokens(chain: string): ManualWatchToken[] {
+  return watchTokensForChainStmt.all(chain) as unknown as ManualWatchToken[];
+}
+
+export interface RobinhoodCheckRecord {
+  mint_address: string;
+  name_collision_count: number | null;
+  liquidity_usd: number | null;
+  pair_age_minutes: number | null;
+  volume_liquidity_ratio: number | null;
+  risk_score: number;
+  risk_level: string;
+  reasons: string;
+  checked_at: number;
+}
+
+const upsertRobinhoodCheckStmt = db.prepare(`
+  INSERT INTO robinhood_checks (
+    mint_address, name_collision_count, liquidity_usd, pair_age_minutes,
+    volume_liquidity_ratio, risk_score, risk_level, reasons, checked_at
+  ) VALUES (
+    @mint_address, @name_collision_count, @liquidity_usd, @pair_age_minutes,
+    @volume_liquidity_ratio, @risk_score, @risk_level, @reasons, @checked_at
+  )
+  ON CONFLICT(mint_address) DO UPDATE SET
+    name_collision_count = excluded.name_collision_count,
+    liquidity_usd = excluded.liquidity_usd,
+    pair_age_minutes = excluded.pair_age_minutes,
+    volume_liquidity_ratio = excluded.volume_liquidity_ratio,
+    risk_score = excluded.risk_score,
+    risk_level = excluded.risk_level,
+    reasons = excluded.reasons,
+    checked_at = excluded.checked_at
+`);
+
+export function upsertRobinhoodCheck(record: RobinhoodCheckRecord): void {
+  upsertRobinhoodCheckStmt.run({ ...record });
+}
+
+const robinhoodTokensStmt = db.prepare(`
+  SELECT t.*,
+    ms.price_usd, ms.market_cap_usd, ms.liquidity_usd AS latest_liquidity_usd,
+    ms.volume_m5, ms.volume_h1, ms.volume_h24, ms.price_change_h24, ms.dex_id,
+    rc.name_collision_count, rc.pair_age_minutes, rc.volume_liquidity_ratio,
+    rc.risk_score, rc.risk_level, rc.reasons AS risk_reasons, rc.checked_at AS risk_checked_at
+  FROM tokens t
+  LEFT JOIN (
+    SELECT m1.* FROM market_snapshots m1
+    WHERE m1.captured_at = (SELECT MAX(m2.captured_at) FROM market_snapshots m2 WHERE m2.mint_address = m1.mint_address)
+  ) ms ON ms.mint_address = t.mint_address
+  LEFT JOIN robinhood_checks rc ON rc.mint_address = t.mint_address
+  WHERE t.chain = 'robinhood'
+  ORDER BY t.discovered_at DESC LIMIT ?
+`);
+
+export function getRobinhoodTokens(limit = 100): Record<string, unknown>[] {
+  return robinhoodTokensStmt.all(limit) as unknown as Record<string, unknown>[];
 }

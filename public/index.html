@@ -34,6 +34,12 @@
   .stats-row .stat-value { font-size: 18px; font-weight: 700; display: block; }
   .stats-row .stat-label { color: #8a8f98; font-size: 11px; }
   .section-label { font-size: 11px; color: #8a8f98; text-transform: uppercase; margin: 12px 0 6px; }
+  .watch-form { display: flex; gap: 8px; margin-bottom: 12px; }
+  .watch-form input { background: #0b0d10; border: 1px solid #1f2329; color: #e6e6e6; border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  .watch-form input[name="address"] { flex: 1; }
+  .watch-form button { background: #1f2329; border: none; color: #e6e6e6; border-radius: 6px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+  .watch-form button:hover { background: #2a2f36; }
+  .hint { font-size: 12px; color: #8a8f98; margin-bottom: 12px; }
 </style>
 </head>
 <body>
@@ -61,6 +67,29 @@
         <tr><th>Exit Time</th><th>Mint</th><th>P&amp;L</th><th>Reason</th></tr>
       </thead>
       <tbody id="closed-positions"></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Robinhood Chain Watchlist</h2>
+    <div class="hint">
+      No real-time launch feed exists for this chain, so discovery relies on DexScreener's boosted-token feed plus
+      whatever you add manually below. Legitimacy checks are DexScreener-only — no on-chain contract ownership check
+      is available (would need an EVM RPC key, not configured).
+    </div>
+    <form class="watch-form" id="watch-form">
+      <input type="text" name="address" placeholder="Token contract address (0x...)" required />
+      <input type="text" name="label" placeholder="Label (optional)" />
+      <button type="submit">Watch</button>
+    </form>
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th><th>Name</th><th>Ticker</th><th>Address</th><th>MC (USD)</th>
+          <th>Liquidity</th><th>Vol 24h</th><th>Age</th><th>Legitimacy</th>
+        </tr>
+      </thead>
+      <tbody id="rh-rows"></tbody>
     </table>
   </div>
 
@@ -246,6 +275,85 @@
         .join("");
     }
 
+    const rhRowsEl = document.getElementById("rh-rows");
+    const rhSeen = new Set();
+
+    function fmtAge(minutes) {
+      if (minutes === null || minutes === undefined) return "—";
+      if (minutes < 60) return minutes.toFixed(0) + "m";
+      if (minutes < 1440) return (minutes / 60).toFixed(1) + "h";
+      return (minutes / 1440).toFixed(1) + "d";
+    }
+
+    function rhLegitimacyHtml(token) {
+      if (!token.risk_level) return `<span class="badge PENDING">checking…</span>`;
+      const reasons = token.risk_reasons ? JSON.parse(token.risk_reasons).join(" | ") : "";
+      const collision = token.name_collision_count > 0 ? ` ⚠ ${token.name_collision_count} name clash(es)` : "";
+      return `<span class="badge ${token.risk_level}" title="${reasons.replace(/"/g, "'")}">${token.risk_level} (${token.risk_score})${collision}</span>`;
+    }
+
+    function rhPrependRow(token, isNew) {
+      if (rhSeen.has(token.mint_address)) return;
+      rhSeen.add(token.mint_address);
+
+      const tr = document.createElement("tr");
+      tr.dataset.mint = token.mint_address;
+      if (isNew) tr.className = "new-row";
+      tr.innerHTML = `
+        <td class="mono">${fmtTime(token.discovered_at)}</td>
+        <td>${token.name ?? "—"}</td>
+        <td>${token.ticker ?? "—"}</td>
+        <td class="mono" title="${token.mint_address}">${shorten(token.mint_address)}</td>
+        <td class="mc-cell">${fmtUsd(token.market_cap_usd)}</td>
+        <td class="liq-cell">${fmtUsd(token.latest_liquidity_usd)}</td>
+        <td class="vol-cell">${fmtUsd(token.volume_h24)}</td>
+        <td class="age-cell">${fmtAge(token.pair_age_minutes)}</td>
+        <td class="legit-cell">${rhLegitimacyHtml(token)}</td>
+      `;
+      rhRowsEl.prepend(tr);
+    }
+
+    function rhUpdateRow(update) {
+      const tr = rhRowsEl.querySelector(`tr[data-mint="${update.mint_address}"]`);
+      if (!tr) return;
+      tr.querySelector(".legit-cell").innerHTML = rhLegitimacyHtml(update);
+      if (update.market_cap_usd !== undefined) tr.querySelector(".mc-cell").innerHTML = fmtUsd(update.market_cap_usd);
+      if (update.liquidity_usd !== undefined) tr.querySelector(".liq-cell").innerHTML = fmtUsd(update.liquidity_usd);
+      if (update.pair_age_minutes !== undefined) tr.querySelector(".age-cell").innerHTML = fmtAge(update.pair_age_minutes);
+    }
+
+    async function loadRobinhoodInitial() {
+      const res = await fetch("/api/robinhood/tokens?limit=100");
+      const tokens = await res.json();
+      for (const t of tokens) rhPrependRow(t, false);
+    }
+
+    function connectRobinhoodStream() {
+      const es = new EventSource("/api/robinhood/stream");
+      es.addEventListener("new-robinhood-token", async () => {
+        const res = await fetch("/api/robinhood/tokens?limit=100");
+        const tokens = await res.json();
+        for (const t of tokens) rhPrependRow(t, true);
+      });
+      es.addEventListener("robinhood-updated", (e) => {
+        rhUpdateRow(JSON.parse(e.data));
+      });
+    }
+
+    document.getElementById("watch-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      const address = form.address.value.trim();
+      const label = form.label.value.trim();
+      if (!address) return;
+      await fetch("/api/robinhood/watch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address, label: label || undefined }),
+      });
+      form.reset();
+    });
+
     async function loadInitial() {
       const res = await fetch("/api/tokens?limit=100");
       const tokens = await res.json();
@@ -289,6 +397,7 @@
     loadInitial().then(connectStream);
     refreshPaperPanel();
     setInterval(refreshPaperPanel, 5000);
+    loadRobinhoodInitial().then(connectRobinhoodStream);
   </script>
 </body>
 </html>

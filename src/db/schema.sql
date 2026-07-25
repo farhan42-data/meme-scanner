@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS tokens (
   metadata_uri        TEXT,
   image_url           TEXT,
   raw_payload         TEXT NOT NULL,
-  discovered_at       INTEGER NOT NULL
+  discovered_at       INTEGER NOT NULL,
+  chain               TEXT NOT NULL DEFAULT 'solana'
 );
 
 CREATE INDEX IF NOT EXISTS idx_tokens_discovered_at ON tokens (discovered_at DESC);
@@ -105,3 +106,29 @@ CREATE TABLE IF NOT EXISTS paper_positions (
 
 CREATE INDEX IF NOT EXISTS idx_paper_positions_status ON paper_positions (status);
 CREATE INDEX IF NOT EXISTS idx_paper_positions_mint ON paper_positions (mint_address);
+
+-- Tokens the user wants tracked even though there's no real-time discovery
+-- feed for their chain (e.g. Robinhood Chain has no pump.fun-style firehose).
+CREATE TABLE IF NOT EXISTS manual_watch_tokens (
+  chain         TEXT NOT NULL,
+  address       TEXT NOT NULL,
+  label         TEXT,
+  added_at      INTEGER NOT NULL,
+  PRIMARY KEY (chain, address)
+);
+
+-- DexScreener-only legitimacy heuristics for chains without an available RPC
+-- for on-chain ownership/mint-authority checks (e.g. Robinhood Chain — no
+-- EVM RPC is configured here, unlike Helius for Solana). Explicitly weaker
+-- than safety_checks; name/symbol collisions are the main signal.
+CREATE TABLE IF NOT EXISTS robinhood_checks (
+  mint_address        TEXT PRIMARY KEY REFERENCES tokens(mint_address),
+  name_collision_count INTEGER,
+  liquidity_usd        REAL,
+  pair_age_minutes     REAL,
+  volume_liquidity_ratio REAL,
+  risk_score            INTEGER NOT NULL,
+  risk_level             TEXT NOT NULL,
+  reasons                 TEXT NOT NULL,
+  checked_at              INTEGER NOT NULL
+);

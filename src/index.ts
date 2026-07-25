@@ -8,6 +8,7 @@ import { startTradePoller } from "./wallets/tradePoller.js";
 import { startStatsEngine } from "./wallets/statsEngine.js";
 import { startScoreLoop } from "./scoring/scoreLoop.js";
 import { startPaperTradingLoop } from "./paper/tradingLoop.js";
+import { startRobinhoodDiscovery } from "./discovery/robinhoodDiscovery.js";
 
 const PORT = Number(process.env.PORT) || 4000;
 const PUMPPORTAL_WS_URL = process.env.PUMPPORTAL_WS_URL || "wss://pumpportal.fun/api/data";
@@ -29,6 +30,7 @@ const PAPER_MAX_OPEN_POSITIONS = Number(process.env.PAPER_MAX_OPEN_POSITIONS) ||
 const PAPER_TRAILING_STOP_PCT = Number(process.env.PAPER_TRAILING_STOP_PCT) || 25;
 const PAPER_HARD_STOP_LOSS_PCT = Number(process.env.PAPER_HARD_STOP_LOSS_PCT) || 40;
 const PAPER_MAX_HOLD_MINUTES = Number(process.env.PAPER_MAX_HOLD_MINUTES) || 60;
+const ROBINHOOD_POLL_INTERVAL_MS = Number(process.env.ROBINHOOD_POLL_INTERVAL_MS) || 45000;
 
 startDiscovery(PUMPPORTAL_WS_URL);
 
@@ -54,6 +56,7 @@ startPaperTradingLoop(PAPER_LOOP_INTERVAL_MS, MARKET_TRACK_WINDOW_MINUTES * 60_0
   hardStopLossPct: PAPER_HARD_STOP_LOSS_PCT,
   maxHoldMinutes: PAPER_MAX_HOLD_MINUTES,
 });
+startRobinhoodDiscovery(ROBINHOOD_POLL_INTERVAL_MS);
 
 const app = createServer();
 app.listen(PORT, () => {
