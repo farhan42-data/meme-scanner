@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>memecoin-scanner — live discovery</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0d10; color: #e6e6e6; margin: 0; padding: 24px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+  .status { font-size: 13px; color: #8a8f98; margin-bottom: 16px; }
+  .status.connected { color: #4ade80; }
+  .status.disconnected { color: #f87171; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #1f2329; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+  th { color: #8a8f98; font-weight: 500; position: sticky; top: 0; background: #0b0d10; }
+  tr.new-row { animation: flash 1.5s ease-out; }
+  @keyframes flash { from { background: #1e3a2f; } to { background: transparent; } }
+  .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #8a8f98; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .badge.LOW { background: #14301f; color: #4ade80; }
+  .badge.MEDIUM { background: #3a2f14; color: #fbbf24; }
+  .badge.HIGH { background: #3a1414; color: #f87171; }
+  .badge.PENDING { background: #1f2329; color: #8a8f98; }
+  .pos { color: #4ade80; }
+  .neg { color: #f87171; }
+  .dim { color: #8a8f98; }
+  .smart { color: #60a5fa; font-weight: 600; }
+  .badge.BUY { background: #14301f; color: #4ade80; }
+  .badge.WATCH { background: #3a2f14; color: #fbbf24; }
+  .badge.REJECT { background: #1f2329; color: #8a8f98; }
+  .panel { background: #111418; border: 1px solid #1f2329; border-radius: 8px; padding: 16px; margin-bottom: 24px; }
+  .panel h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px; }
+  .stats-row { display: flex; gap: 24px; margin-bottom: 12px; font-size: 13px; }
+  .stats-row .stat-value { font-size: 18px; font-weight: 700; display: block; }
+  .stats-row .stat-label { color: #8a8f98; font-size: 11px; }
+  .section-label { font-size: 11px; color: #8a8f98; text-transform: uppercase; margin: 12px 0 6px; }
+</style>
+</head>
+<body>
+  <h1>memecoin-scanner</h1>
+  <div id="status" class="status">connecting…</div>
+
+  <div class="panel">
+    <h2>Paper Portfolio (simulated — no real funds)</h2>
+    <div class="stats-row" id="paper-stats">
+      <div><span class="stat-value" id="stat-open">—</span><span class="stat-label">OPEN</span></div>
+      <div><span class="stat-value" id="stat-closed">—</span><span class="stat-label">CLOSED</span></div>
+      <div><span class="stat-value" id="stat-winrate">—</span><span class="stat-label">WIN RATE</span></div>
+      <div><span class="stat-value" id="stat-avgpnl">—</span><span class="stat-label">AVG P&amp;L</span></div>
+    </div>
+    <div class="section-label">Open positions</div>
+    <table>
+      <thead>
+        <tr><th>Entry Time</th><th>Mint</th><th>Entry Price</th><th>Current</th><th>Unrealized P&amp;L</th></tr>
+      </thead>
+      <tbody id="open-positions"></tbody>
+    </table>
+    <div class="section-label">Recently closed</div>
+    <table>
+      <thead>
+        <tr><th>Exit Time</th><th>Mint</th><th>P&amp;L</th><th>Reason</th></tr>
+      </thead>
+      <tbody id="closed-positions"></tbody>
+    </table>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Name</th>
+        <th>Ticker</th>
+        <th>Mint</th>
+        <th>Creator</th>
+        <th>Initial MC (SOL)</th>
+        <th>Risk</th>
+        <th>MC (USD)</th>
+        <th>Vol 5m</th>
+        <th>24h Δ%</th>
+        <th>Buyers</th>
+        <th>Score</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <script>
+    const rowsEl = document.getElementById("rows");
+    const statusEl = document.getElementById("status");
+    const seen = new Set();
+
+    function fmtTime(ms) {
+      return new Date(ms).toLocaleTimeString();
+    }
+
+    function shorten(addr) {
+      if (!addr) return "—";
+      return addr.slice(0, 4) + "…" + addr.slice(-4);
+    }
+
+    function fmtUsd(n) {
+      if (n === null || n === undefined) return "—";
+      if (n >= 1_000_000) return "$" + (n / 1_000_000).toFixed(2) + "M";
+      if (n >= 1_000) return "$" + (n / 1_000).toFixed(1) + "K";
+      return "$" + n.toFixed(0);
+    }
+
+    function fmtPct(n) {
+      if (n === null || n === undefined) return "—";
+      const cls = n > 0 ? "pos" : n < 0 ? "neg" : "dim";
+      const sign = n > 0 ? "+" : "";
+      return `<span class="${cls}">${sign}${n.toFixed(1)}%</span>`;
+    }
+
+    function riskBadgeHtml(token) {
+      if (token.risk_level) {
+        const reasons = token.risk_reasons ? JSON.parse(token.risk_reasons).join("; ") : "";
+        return `<span class="badge ${token.risk_level}" title="${reasons.replace(/"/g, "'")}">${token.risk_level} (${token.risk_score})</span>`;
+      }
+      return `<span class="badge PENDING">checking…</span>`;
+    }
+
+    function marketCellsHtml(token) {
+      return {
+        mc: fmtUsd(token.market_cap_usd),
+        vol: fmtUsd(token.volume_m5),
+        chg: fmtPct(token.price_change_h24),
+      };
+    }
+
+    function buyersHtml(token) {
+      const count = token.buyer_count ?? 0;
+      const smart = token.smart_buyer_count ?? 0;
+      if (count === 0) return "—";
+      if (smart > 0) return `<span class="smart">${count} (${smart} smart)</span>`;
+      return `${count}`;
+    }
+
+    function scoreBadgeHtml(token) {
+      if (token.verdict) {
+        const reasons = token.score_reasons ? JSON.parse(token.score_reasons).join(" | ") : "";
+        return `<span class="badge ${token.verdict}" title="${reasons.replace(/"/g, "'")}">${token.verdict} (${token.overall_score})</span>`;
+      }
+      return `<span class="badge PENDING">—</span>`;
+    }
+
+    function prependRow(token, isNew) {
+      if (seen.has(token.mint_address)) return;
+      seen.add(token.mint_address);
+
+      const m = marketCellsHtml(token);
+      const tr = document.createElement("tr");
+      tr.dataset.mint = token.mint_address;
+      if (isNew) tr.className = "new-row";
+      tr.innerHTML = `
+        <td class="mono">${fmtTime(token.discovered_at)}</td>
+        <td>${token.name ?? "—"}</td>
+        <td>${token.ticker ?? "—"}</td>
+        <td class="mono" title="${token.mint_address}">${shorten(token.mint_address)}</td>
+        <td class="mono" title="${token.creator_wallet ?? ""}">${shorten(token.creator_wallet)}</td>
+        <td>${token.initial_market_cap ?? "—"}</td>
+        <td class="risk-cell">${riskBadgeHtml(token)}</td>
+        <td class="mc-cell">${m.mc}</td>
+        <td class="vol-cell">${m.vol}</td>
+        <td class="chg-cell">${m.chg}</td>
+        <td class="buyers-cell">${buyersHtml(token)}</td>
+        <td class="score-cell">${scoreBadgeHtml(token)}</td>
+      `;
+      rowsEl.prepend(tr);
+    }
+
+    function updateRisk(safety) {
+      const tr = rowsEl.querySelector(`tr[data-mint="${safety.mint_address}"]`);
+      if (!tr) return;
+      tr.querySelector(".risk-cell").innerHTML = riskBadgeHtml(safety);
+    }
+
+    function updateMarket(snapshot) {
+      const tr = rowsEl.querySelector(`tr[data-mint="${snapshot.mint_address}"]`);
+      if (!tr) return;
+      const m = marketCellsHtml(snapshot);
+      tr.querySelector(".mc-cell").innerHTML = m.mc;
+      tr.querySelector(".vol-cell").innerHTML = m.vol;
+      tr.querySelector(".chg-cell").innerHTML = m.chg;
+    }
+
+    function updateBuyers(update) {
+      const tr = rowsEl.querySelector(`tr[data-mint="${update.mint_address}"]`);
+      if (!tr) return;
+      tr.querySelector(".buyers-cell").innerHTML = buyersHtml(update);
+    }
+
+    function updateScore(score) {
+      const tr = rowsEl.querySelector(`tr[data-mint="${score.mint_address}"]`);
+      if (!tr) return;
+      tr.querySelector(".score-cell").innerHTML = scoreBadgeHtml(score);
+    }
+
+    function fmtPrice(n) {
+      if (n === null || n === undefined) return "—";
+      return "$" + n.toPrecision(3);
+    }
+
+    async function refreshPaperPanel() {
+      const [positions, stats] = await Promise.all([
+        fetch("/api/paper/positions?limit=50").then((r) => r.json()),
+        fetch("/api/paper/stats").then((r) => r.json()),
+      ]);
+
+      document.getElementById("stat-closed").textContent = stats.total_closed ?? 0;
+      document.getElementById("stat-winrate").textContent =
+        stats.win_rate_pct === null ? "—" : stats.win_rate_pct.toFixed(0) + "%";
+      document.getElementById("stat-avgpnl").innerHTML =
+        stats.avg_pnl_pct === null ? "—" : fmtPct(stats.avg_pnl_pct);
+
+      const open = positions.filter((p) => p.status === "open");
+      const closed = positions.filter((p) => p.status === "closed");
+      document.getElementById("stat-open").textContent = open.length;
+
+      const openBody = document.getElementById("open-positions");
+      openBody.innerHTML = open
+        .map((p) => {
+          const current = p.peak_price_usd; // best readily-available live figure between polls
+          const pnl = ((current - p.entry_price_usd) / p.entry_price_usd) * 100;
+          return `<tr>
+            <td class="mono">${fmtTime(p.entry_time)}</td>
+            <td>${p.name ?? shorten(p.mint_address)} ${p.ticker ? "(" + p.ticker + ")" : ""}</td>
+            <td>${fmtPrice(p.entry_price_usd)}</td>
+            <td>${fmtPrice(current)}</td>
+            <td>${fmtPct(pnl)}</td>
+          </tr>`;
+        })
+        .join("");
+
+      const closedBody = document.getElementById("closed-positions");
+      closedBody.innerHTML = closed
+        .slice(0, 20)
+        .map(
+          (p) => `<tr>
+            <td class="mono">${fmtTime(p.exit_time)}</td>
+            <td>${p.name ?? shorten(p.mint_address)} ${p.ticker ? "(" + p.ticker + ")" : ""}</td>
+            <td>${fmtPct(p.pnl_pct)}</td>
+            <td>${p.exit_reason ?? "—"}</td>
+          </tr>`
+        )
+        .join("");
+    }
+
+    async function loadInitial() {
+      const res = await fetch("/api/tokens?limit=100");
+      const tokens = await res.json();
+      for (const t of tokens) prependRow(t, false);
+    }
+
+    function connectStream() {
+      const es = new EventSource("/api/stream");
+      es.onopen = () => {
+        statusEl.textContent = "live";
+        statusEl.className = "status connected";
+      };
+      es.onerror = () => {
+        statusEl.textContent = "disconnected — retrying…";
+        statusEl.className = "status disconnected";
+      };
+      es.addEventListener("new-token", (e) => {
+        const token = JSON.parse(e.data);
+        prependRow(token, true);
+      });
+      es.addEventListener("safety-checked", (e) => {
+        const safety = JSON.parse(e.data);
+        updateRisk(safety);
+      });
+      es.addEventListener("market-updated", (e) => {
+        const snapshot = JSON.parse(e.data);
+        updateMarket(snapshot);
+      });
+      es.addEventListener("wallet-trade", (e) => {
+        const update = JSON.parse(e.data);
+        updateBuyers(update);
+      });
+      es.addEventListener("score-updated", (e) => {
+        const score = JSON.parse(e.data);
+        updateScore(score);
+      });
+      es.addEventListener("position-opened", () => refreshPaperPanel());
+      es.addEventListener("position-closed", () => refreshPaperPanel());
+    }
+
+    loadInitial().then(connectStream);
+    refreshPaperPanel();
+    setInterval(refreshPaperPanel, 5000);
+  </script>
+</body>
+</html>
